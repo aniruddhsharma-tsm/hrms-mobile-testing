@@ -8,34 +8,46 @@ import { StyleSheet, View, Modal, Text, TouchableOpacity, Platform, Alert } from
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
-// --- PRODUCTION CONFIGURATION ---
+// --- CONFIGURATION ---
 const GEOFENCE_TASK_NAME = 'hrms-production-geofence';
 const IGNORE_TIMESTAMP_KEY = '@ignore_until';
-// Actual Office Coordinates
 const OFFICE_COORDS = { lat: 18.58300295858, lon: 73.72606481487686 }; 
 const RADIUS_METERS = 100;
 
-// --- BACKGROUND TASK ENGINE ---
+// Haversine Distance Calculation
+const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
+  const R = 6371e3; 
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+            Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) * Math.sin(dLon/2) * Math.sin(dLon/2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+};
+
+// Helper: Unified Notification Dispatcher
+const sendBoundaryNotification = async (message: string) => {
+  const ignoreUntil = await AsyncStorage.getItem(IGNORE_TIMESTAMP_KEY);
+  const now = Date.now();
+  
+  if (!ignoreUntil || now > parseInt(ignoreUntil)) {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: "Boundary Alert 📍",
+        body: message,
+        sound: true,
+        priority: Notifications.AndroidNotificationPriority.MAX,
+      },
+      trigger: null,
+    });
+  }
+};
+
+// --- LOGIC 1: BACKGROUND GEOFENCE (Native Hardware Backup) ---
 TaskManager.defineTask(GEOFENCE_TASK_NAME, async ({ data: { eventType }, error }: any) => {
   if (error) return;
-
-  // Triggers ONLY when user exits the 100m zone
   if (eventType === Location.GeofencingEventType.Exit) {
-    const now = Date.now();
-    const ignoreUntil = await AsyncStorage.getItem(IGNORE_TIMESTAMP_KEY);
-    
-    // Check if the 1-hour "Ignore" window is active
-    if (!ignoreUntil || now > parseInt(ignoreUntil)) {
-      await Notifications.scheduleNotificationAsync({
-        content: {
-          title: "Boundary Alert 📍",
-          body: "You are outside the 100m office zone. Please remember to check-out.",
-          sound: true,
-          priority: Notifications.AndroidNotificationPriority.MAX,
-        },
-        trigger: null, // Send immediately upon exit
-      });
-    }
+    await sendBoundaryNotification("Hardware Detect: You left the office premises.");
   }
 });
 
@@ -44,34 +56,67 @@ export default function HomeScreen() {
   const webViewRef = useRef(null);
 
   useEffect(() => {
+    // ✅ FIX: TypeScript NotificationBehavior Error resolved
+    Notifications.setNotificationHandler({
+      handleNotification: async () => ({
+        shouldShowAlert: true,
+        shouldPlaySound: true,
+        shouldSetBadge: false,
+        shouldShowBanner: true, 
+        shouldShowList: true,   
+      }),
+    });
+
     setupApp();
-    
-    // Listener for when user taps the notification
-    const subscription = Notifications.addNotificationResponseReceivedListener(() => {
+
+    const sub = Notifications.addNotificationResponseReceivedListener(() => {
       setShowModal(true);
     });
-    return () => subscription.remove();
+    return () => sub.remove();
   }, []);
 
   const setupApp = async () => {
-    // 1. Request Permissions
+    // 1. Permissions
     await Notifications.requestPermissionsAsync();
     await Location.requestForegroundPermissionsAsync();
-    const { status } = await Location.requestBackgroundPermissionsAsync();
+    const { status: bgStatus } = await Location.requestBackgroundPermissionsAsync();
 
-    if (status === 'granted') {
-      if (Platform.OS === 'android') {
-        await Notifications.setNotificationChannelAsync('default', {
-          name: 'default',
-          importance: Notifications.AndroidImportance.MAX,
-        });
-      }
-      
-      // 2. Start Production Engines
+    // 2. Android Channel Registration
+    if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync('hrms-alerts', {
+        name: 'HRMS Alerts',
+        importance: Notifications.AndroidImportance.MAX,
+        vibrationPattern: [0, 250, 250, 250],
+      });
+    }
+
+    if (bgStatus === 'granted') {
       startGeofencing();
       scheduleDailyCheckIn();
+      
+      // ✅ LOGIC 2: MANUAL MONITOR (Runs every 60 seconds)
+      // This ensures the notification fires even if the Geofence "sleeps"
+      setInterval(checkManualDistance, 60000); 
+      
+      // Initial check on startup (Wait 4 seconds for GPS warm-up)
+      setTimeout(checkManualDistance, 4000); 
     } else {
-      Alert.alert("Permission Required", "This app requires 'Allow all the time' location access to function properly.");
+      Alert.alert("Permission", "Please set Location to 'Allow all the time' in Settings.");
+    }
+  };
+
+  const checkManualDistance = async () => {
+    try {
+      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      const dist = getDistance(loc.coords.latitude, loc.coords.longitude, OFFICE_COORDS.lat, OFFICE_COORDS.lon);
+      
+      console.log(`Current distance check: ${dist.toFixed(2)}m`);
+
+      if (dist > RADIUS_METERS) {
+        await sendBoundaryNotification(`Manual Detect: You are ${dist.toFixed(0)}m outside the zone.`);
+      }
+    } catch (e) {
+      console.log("GPS busy or signal lost.");
     }
   };
 
@@ -79,7 +124,6 @@ export default function HomeScreen() {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK_NAME);
     if (isRegistered) await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME);
 
-    // Watch the real office boundary
     await Location.startGeofencingAsync(GEOFENCE_TASK_NAME, [{
       identifier: 'OFFICE_ZONE',
       latitude: OFFICE_COORDS.lat,
@@ -90,19 +134,18 @@ export default function HomeScreen() {
   };
 
   const scheduleDailyCheckIn = async () => {
-    // Clear old test reminders
+    // Clean old triggers
     await Notifications.cancelAllScheduledNotificationsAsync();
 
-    // Schedule for exactly 10:30 AM Daily
+    // ✅ LOGIC 3: 10:30 AM Daily Native Reminder
     await Notifications.scheduleNotificationAsync({
       content: {
         title: "Check-In Reminder ⏰",
-        body: "It's 10:30 AM! Have you checked in to HRMS yet?",
+        body: "It's 10:30 AM! Please check-in to HRMS Smart-Remind.",
         sound: true,
-        priority: Notifications.AndroidNotificationPriority.HIGH,
       },
       trigger: {
-        type: SchedulableTriggerInputTypes.DAILY, //
+        type: SchedulableTriggerInputTypes.DAILY,
         hour: 10,
         minute: 30,
       } as any,
@@ -110,14 +153,10 @@ export default function HomeScreen() {
   };
 
   const handleIgnore = async () => {
-    // Production Ignore Duration: 1 Hour
     const oneHourLater = Date.now() + 3600000; 
     await AsyncStorage.setItem(IGNORE_TIMESTAMP_KEY, oneHourLater.toString());
     setShowModal(false);
-    
-    // Stop currently active notifications
-    await Notifications.cancelAllScheduledNotificationsAsync();
-    Alert.alert("Alerts Paused", "You will not receive boundary alerts for the next 1 hour.");
+    Alert.alert("Paused", "Notifications stopped for 1 hour.");
   };
 
   return (
@@ -132,14 +171,14 @@ export default function HomeScreen() {
         <Modal visible={showModal} transparent animationType="slide">
           <View style={styles.overlay}>
             <View style={styles.modal}>
-              <Text style={styles.title}>Location Alert</Text>
-              <Text>You are outside the office zone. Pause alerts for 1 hour?</Text>
+              <Text style={styles.title}>Boundary Alert</Text>
+              <Text style={styles.bodyText}>You are outside the office zone. Pause alerts for 1 hour?</Text>
               <View style={styles.row}>
                 <TouchableOpacity onPress={() => setShowModal(false)} style={styles.btnSec}>
-                  <Text>Cancel</Text>
+                  <Text style={styles.btnTextSec}>Cancel</Text>
                 </TouchableOpacity>
                 <TouchableOpacity onPress={handleIgnore} style={styles.btnPrim}>
-                  <Text style={{color: '#fff', fontWeight: 'bold'}}>Ignore 1 Hr</Text>
+                  <Text style={styles.btnTextPrim}>Ignore 1 Hr</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -152,9 +191,12 @@ export default function HomeScreen() {
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
-  modal: { width: '85%', backgroundColor: '#fff', padding: 25, borderRadius: 15 },
+  modal: { width: '85%', backgroundColor: '#fff', padding: 25, borderRadius: 15, elevation: 5 },
   title: { fontSize: 20, fontWeight: 'bold', marginBottom: 12, color: '#1A237E' },
+  bodyText: { fontSize: 15, color: '#444', lineHeight: 20 },
   row: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 25 },
   btnSec: { marginRight: 20, padding: 10 },
-  btnPrim: { backgroundColor: '#1A237E', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 8 }
+  btnTextSec: { color: '#666', fontWeight: '600' },
+  btnPrim: { backgroundColor: '#1A237E', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 8 },
+  btnTextPrim: { color: '#fff', fontWeight: 'bold' }
 });
